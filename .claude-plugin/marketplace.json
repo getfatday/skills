@@ -149,6 +149,24 @@
       ]
     },
     {
+      "name": "memory-reclaim",
+      "source": "./plugins/memory-reclaim",
+      "description": "Relieve memory pressure on a macOS laptop by the owner's written policy: read-only census (pressure level, swap, free disk, footprint per app with WebKit attributed to its owning app), one dry-run-by-default executor that sheds in the policy's order (idle speech servers, idle Docker, orphaned Claude helpers, apps not on the keep list, unpiloted Chrome), re-measures after every step, stops at the policy's stop condition, never during a Zoom meeting, ledgers every action.",
+      "author": {
+        "name": "getfatday"
+      },
+      "category": "developer-tools",
+      "keywords": [
+        "memory",
+        "swap",
+        "pressure",
+        "reclaim",
+        "macos",
+        "webkit",
+        "policy"
+      ]
+    },
+    {
       "name": "main-refresh",
       "source": "./plugins/main-refresh",
       "description": "Keep a local main checkout equal to origin/main for people who branch through Claude worktrees. Decides safety before acting (UP_TO_DATE, SAFE, BLOCKED, DIVERGED, LOCKED), fast-forwards only when safe, and parks dirty files and local-only commits losslessly on a wip/main-<date>-<n> branch. Never stashes. UserPromptSubmit hook applies from any checkout.",
