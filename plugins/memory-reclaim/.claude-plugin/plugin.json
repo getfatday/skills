@@ -1,0 +1,17 @@
+{
+  "name": "memory-reclaim",
+  "description": "Relieve memory pressure on a macOS laptop by the owner's written policy: read-only census (pressure level, swap, free disk, footprint per app with WebKit attributed to its owning app, Zoom meeting and Chrome-pilot guards), one dry-run-by-default executor that sheds in the policy's order (idle speech servers, idle Docker, orphaned Claude helpers, apps not on the keep list, unpiloted Chrome), re-measures after every step, stops at the policy's stop condition, never acts during a Zoom meeting, never touches the keep list without a recorded human decision, and ledgers every action with before and after numbers.",
+  "version": "0.1.0",
+  "author": {
+    "name": "getfatday"
+  },
+  "keywords": [
+    "memory",
+    "swap",
+    "pressure",
+    "reclaim",
+    "macos",
+    "webkit",
+    "policy"
+  ]
+}
