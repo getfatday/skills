@@ -121,7 +121,10 @@ that moves main. The PARKED line has a different shape depending on whether main
 own index is never written. It carries every dirty tracked change (edits, deletions, renames, mode
 changes, symlinks, a moved submodule pointer) and every untracked file that collides with upstream
 or with a dirty tracked path, including file and directory collisions such as an untracked `foo`
-where upstream adds `foo/bar`. Before it clears main, it checks the copy twice: the parked worktree
+where upstream adds `foo/bar`. It also carries what status does not show but `reset --hard` would
+overwrite: an edit to an assume-unchanged file, a file removed with `git rm --cached` that is now
+ignored, and a same-size edit made in the second the index was written. skip-worktree files stay
+as they are. The PARKED count is the number of paths the parked commit changes. Before it clears main, it checks the copy twice: the parked worktree
 must hold the same bytes as main, and a second capture must give the same tree.
 
 On BLOCKED: creates the branch at the parked commit, with a worktree at

@@ -160,16 +160,18 @@ fi
 # when a directory above it is in the set (untracked foo/bar, upstream adds the file foo).
 #   blocking_tracked    dirty tracked paths that collide with upstream            (check, apply)
 #   blocking_untracked  untracked paths that collide with upstream                (check, apply)
-#   capture_untracked   untracked paths that collide with upstream or with a dirty tracked path.
-#                       park carries these: reset --hard would delete or overwrite them.
+#   capture_untracked   untracked paths that collide with upstream or with a dirty tracked path,
+#                       plus every path deleted in the index that is still a file on disk (git rm
+#                       --cached; status hides it when the file is now ignored). park carries
+#                       these: reset --hard would delete or overwrite them.
 #   capture_nested      capture paths that are nested repositories (status prints them as dir/)
 # With core.ignorecase (the default on macOS and Windows) paths are compared case-folded (ASCII), so
 # an untracked Up.TXT collides with an upstream up.txt: on such a filesystem they are one file.
 # Prints five counts: dirty, blocking_tracked, blocking_untracked, capture, nested.
 ignorecase="$(g config --bool core.ignorecase 2>/dev/null || true)"
 counts="$(perl -e '
-  use strict; use warnings;
-  my ($d, $ic) = @ARGV; local $/ = "\0";
+  use strict; use warnings; no warnings "newline";
+  my ($d, $ic, $mw) = @ARGV; local $/ = "\0";
   sub rd { open(my $h, "<", $_[0]) or die "$_[0]: $!\n"; my @a = <$h>; chomp @a; close $h; @a }
   sub wr { my $f = shift; open(my $h, ">", "$d/$f") or die "$f: $!\n"; print $h map { "$_\0" } @_; close $h or die "$f: $!\n" }
   sub key { my $p = shift; $p =~ s{/\z}{}; $ic eq "true" ? lc($p) : $p }
@@ -177,21 +179,29 @@ counts="$(perl -e '
   sub idx { my (%e, %dirs); for (@_) { my $k = key($_); $e{$k} = 1; $dirs{$_} = 1 for ups($k) } [\%e, \%dirs] }
   sub hit { my ($s, $p) = @_; my $k = key($p); return 1 if $s->[0]{$k} || $s->[1]{$k}; for (ups($k)) { return 1 if $s->[0]{$_} } 0 }
   my @up = rd("$d/upstream");
-  my (@dirty, @untracked);
+  my (@dirty, @untracked, @unindexed, %indexed);
   for (rd("$d/status")) {
     my ($xy, $p) = (substr($_, 0, 2), substr($_, 3));
-    if ($xy eq "??") { push @untracked, $p } else { push @dirty, $p }
+    if ($xy eq "??") { push @untracked, $p; next }
+    push @dirty, $p;
+    # Deleted in the index, but a file or symlink is still on disk: the reset would overwrite it.
+    if (substr($xy, 0, 1) eq "D") { push @unindexed, $p if lstat("$mw/$p") && !-d _ }
+    else { $indexed{lc $p} = 1 }
   }
+  # With core.ignorecase, a case-only rename (D Case.txt, A case.txt) finds the new file under
+  # the old name: that file is in the index already, so it is not an unindexed file.
+  @unindexed = grep { !$indexed{lc $_} } @unindexed if $ic eq "true";
   my $u = idx(@up);
   my $ut = idx(@up, @dirty);
   my @bt = grep { hit($u, $_) } @dirty;
   my @bu = grep { hit($u, $_) } @untracked;
-  my @cu = grep { hit($ut, $_) } @untracked;
+  my %seen;
+  my @cu = grep { !$seen{$_}++ } (grep { hit($ut, $_) } @untracked), @unindexed;
   my @nested = grep { m{/\z} } @cu;
   wr("dirty", @dirty); wr("blocking_tracked", @bt); wr("blocking_untracked", @bu);
   wr("capture_untracked", @cu); wr("capture_nested", @nested);
   print join(" ", scalar(@dirty), scalar(@bt), scalar(@bu), scalar(@cu), scalar(@nested)), "\n";
-' "$tmpd" "${ignorecase:-false}")" || { say "FAILED could not compare local paths with upstream (perl)"; exit 1; }
+'  "$tmpd" "${ignorecase:-false}" "$main_wt")" || { say "FAILED could not compare local paths with upstream (perl)"; exit 1; }
 read -r n_dirty n_bt n_bu n_capture n_nested <<<"$counts"
 
 blocked=$(( n_bt + n_bu ))
@@ -265,7 +275,6 @@ if [[ "$cmd" == "park" ]]; then
   done
   branch="wip/main-$day-$n"
   wt_dir="$main_wt/.claude/worktrees/wip-main-$day-$n"
-  moved=$(( n_dirty + n_capture ))
 
   # first_err: the first error line git wrote to $tmpd/err (warnings come first), for a FAILED line.
   first_err() {
@@ -294,9 +303,22 @@ if [[ "$cmd" == "park" ]]; then
   # build_tree <n>: copy main's index, stage every tracked change (add -u: edits, deletions,
   # mode changes, symlinks, moved submodule pointers) and every capture path into the copy,
   # then print the tree id.
+  # - cp -p keeps the index file's mtime (to the nanosecond on APFS). git trusts an entry's stat
+  #   data only when the file is older than the index file; a fresh mtime on the copy would turn
+  #   off that "racily clean" check, and a same-size edit made in the second the index was written
+  #   would be missed.
+  # - assume-unchanged is cleared in the copy only: add -u skips such entries, but reset --hard
+  #   overwrites them. skip-worktree entries stay as they are: reset leaves those files alone.
   build_tree() {
     local idx="$tmpd/index.$1"
-    /bin/cp "$index_src" "$idx" 2>"$tmpd/err" || return 1
+    /bin/cp -p "$index_src" "$idx" 2>"$tmpd/err" || return 1
+    GIT_INDEX_FILE="$idx" git -C "$main_wt" ls-files -v -z >"$tmpd/tags.$1" 2>"$tmpd/err" || return 1
+    perl -e 'local $/ = "\0"; while (<STDIN>) { chomp; my $t = substr($_, 0, 1); print substr($_, 2), "\0" if $t =~ /[a-z]/ && $t ne "s" }' \
+      <"$tmpd/tags.$1" >"$tmpd/assumed.$1" 2>"$tmpd/err" || return 1
+    if [[ -s "$tmpd/assumed.$1" ]]; then
+      GIT_INDEX_FILE="$idx" git -C "$main_wt" update-index -z --no-assume-unchanged --stdin \
+        <"$tmpd/assumed.$1" >/dev/null 2>"$tmpd/err" || return 1
+    fi
     GIT_INDEX_FILE="$idx" git --literal-pathspecs -C "$main_wt" add -u >/dev/null 2>"$tmpd/err" || return 1
     if (( n_capture > 0 )); then
       GIT_INDEX_FILE="$idx" git --literal-pathspecs -C "$main_wt" add -f \
@@ -307,6 +329,12 @@ if [[ "$cmd" == "park" ]]; then
 
   tree="$(build_tree 1)" || failed "could not capture main's files: $(first_err)"
   head_tree="$(g rev-parse "$local_sha^{tree}")" || failed "could not read main's HEAD tree"
+  # The parked paths, from the trees themselves: PARKED and the commit message count these, so the
+  # count is always the number of paths the parked commit really changes.
+  if ! g diff-tree -r -z --no-renames "$head_tree" "$tree" >"$tmpd/parked" 2>"$tmpd/err"; then
+    failed "could not list the parked paths: $(first_err)"
+  fi
+  moved=$(( $(tr -cd '\000' <"$tmpd/parked" | wc -c) / 2 ))
   if [[ "$tree" == "$head_tree" ]]; then
     # Not diverged and nothing to carry: the branch would hold nothing main does not already have.
     [[ "$diverged" == true ]] || failed "nothing to commit for $wt_dir"
@@ -320,32 +348,41 @@ if [[ "$cmd" == "park" ]]; then
 Moved by main-refresh park so main could fast-forward. $moved path(s)." 2>"$tmpd/err")" \
       || failed "could not write the parked commit: $(first_err)"
   fi
-  if ! g worktree add --quiet -b "$branch" "$wt_dir" "$commit" >/dev/null 2>"$tmpd/err"; then
-    # The branch name was free before this call, so a branch by that name now is this run's own.
-    g branch -D "$branch" >/dev/null 2>&1
-    failed "could not create worktree $wt_dir: $(first_err)"
+  # Hooks are off for this one checkout, as they are for the commit: a failing post-checkout hook
+  # would make worktree add exit non-zero after it made the worktree. The branch name and the
+  # directory were both free before this call, so what is there now is this run's own.
+  if ! g -c core.hooksPath=/dev/null worktree add --quiet -b "$branch" "$wt_dir" "$commit" >/dev/null 2>"$tmpd/err"; then
+    discard; failed "could not create worktree $wt_dir: $(first_err)"
   fi
 
   # Check the copy byte for byte: every path the parked commit changes must read back in the
   # parked worktree exactly as it reads in main. This catches a lossy clean filter, such as
-  # mixed line endings under core.autocrlf.
-  if ! g diff-tree -r -z --no-renames "$local_sha" "$commit" >"$tmpd/parked" 2>"$tmpd/err"; then
-    discard; failed "could not list the parked paths: $(first_err)"
-  fi
+  # mixed line endings under core.autocrlf. A path the commit deletes must hold no file in main
+  # either (a directory is fine: its files are listed on their own), or the reset would overwrite
+  # bytes that are on no branch. With core.ignorecase a file whose name differs only in case from
+  # a parked path is that path (a case-only rename).
   perl -e '
-    use strict; use warnings; use File::Compare;
-    my ($m, $w, $list, $out) = @ARGV; local $/ = "\0";
+    use strict; use warnings; no warnings "newline"; use File::Compare;
+    my ($m, $w, $list, $out, $ic) = @ARGV; local $/ = "\0";
     open(my $h, "<", $list) or die "$list: $!\n";
-    open(my $o, ">", $out) or die "$out: $!\n";
-    my $bad = 0;
+    my (@rec, %kept);
     while (defined(my $hdr = <$h>)) {
       chomp $hdr;
       my $p = <$h>; die "short diff-tree record\n" unless defined $p; chomp $p;
       my $mode = (split / /, substr($hdr, 1))[1];
+      push @rec, [$mode, $p];
+      $kept{lc $p} = 1 if $mode ne "000000";
+    }
+    open(my $o, ">", $out) or die "$out: $!\n";
+    my $bad = 0;
+    for (@rec) {
+      my ($mode, $p) = @$_;
       my ($a, $b) = ("$m/$p", "$w/$p");
       my $ok;
-      # A deleted path holds no file in the copy; a directory there is fine (its files are listed).
-      if    ($mode eq "000000") { $ok = !-l $b && (!-e $b || -d $b) }
+      if    ($mode eq "000000") {
+        $ok = ($ic eq "true" && $kept{lc $p})
+          || (!-l $b && (!-e $b || -d $b) && !-l $a && (!-e $a || -d $a));
+      }
       elsif ($mode eq "160000") { $ok = 1 }
       elsif ($mode eq "120000") { $ok = -l $a && -l $b && readlink($a) eq readlink($b) }
       else  { $ok = !-l $a && -f $a && !-l $b && -f $b && compare($a, $b) == 0 }
@@ -354,7 +391,7 @@ Moved by main-refresh park so main could fast-forward. $moved path(s)." 2>"$tmpd
     }
     close $o or die "$out: $!\n";
     exit($bad ? 1 : 0);
-  ' "$main_wt" "$wt_dir" "$tmpd/parked" "$tmpd/mismatch"
+  ' "$main_wt" "$wt_dir" "$tmpd/parked" "$tmpd/mismatch" "${ignorecase:-false}"
   rc=$?
   if (( rc == 1 )); then
     IFS= read -r -d '' p <"$tmpd/mismatch"

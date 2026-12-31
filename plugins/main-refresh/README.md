@@ -61,6 +61,10 @@ neither has the paths file, the working checkout's copy runs, then the main work
 always runs the plugin's copy. Test the choice with `bash plugins/main-refresh/tests/test-main-refresh.sh`.
 
 `park` builds the parked commit from main's working tree through a temporary index, then checks it.
+The temporary index is a copy of main's index that keeps its mtime, so git's racily-clean check
+still applies. Assume-unchanged bits are cleared in the copy, and every file deleted in the index
+but still on disk is captured, ignored or not. These are exactly the files `reset --hard` would
+overwrite. The checkout of the parked worktree runs with hooks off.
 The parked worktree must hold the same bytes as main, and a second capture must give the same tree.
 Main is cleared only after both checks pass. When a path cannot be captured or checked (an
 unreadable file, a nested repository in the way, a filter or line-ending setting that changes the

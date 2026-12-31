@@ -3,8 +3,9 @@
 #
 # 1. Which main-refresh.sh the prompt hook runs, in five repository layouts.
 # 2. What the plugin's own park prints after it parks commits from a diverged main.
-# 3. Paths with spaces, quotes and control characters: check sees every collision, and park
-#    either parks every byte or stops with FAILED and leaves main exactly as it was.
+# 3. Paths with spaces, quotes and control characters, and index states status does not show
+#    (racily clean entries, assume-unchanged, removed-but-ignored files): check sees every
+#    collision, and park either parks every byte or stops with FAILED and leaves main as it was.
 #
 # The script runs under the same bash as this file ("$BASH"), so
 #   /bin/bash plugins/main-refresh/tests/test-main-refresh.sh
@@ -438,6 +439,96 @@ check "3o park exits 0" "exit=0" "$(echo "$out" | tail -1)"
 check "3o park used the next free name" yes "$(has "$out" "on branch wip/main-$day-2 at")"
 check "3o no branch for the taken name" "" "$(/usr/bin/git -C "$m" branch --list "wip/main-$day-1")"
 check "3o parked the edit" edit "$(blob "wip/main-$day-2:with space.md")"
+
+# 3p. Racy index (F1): a same-size edit in the second main's index was written, while status cannot
+#     refresh main's index (GIT_OPTIONAL_LOCKS=0). Only git's racily-clean check sees the edit, so
+#     the temporary index must keep main's index mtime. Made deterministic with touch -r.
+pk_repo r1
+printf 'k\n' >| "$m/k"; touch -t 202001010000 "$m/k"; base_commit
+/usr/bin/git -C "$m" config core.trustctime false
+echo up >| "$up/n"; push_up
+echo mine-n >| "$m/n"
+touch -r "$m/k" "$tmp/r1-ref"
+printf 'K\n' >| "$m/k"
+touch -r "$tmp/r1-ref" "$m/k"
+touch -r "$tmp/r1-ref" "$m/.git/index"
+out="$( export GIT_OPTIONAL_LOCKS=0; run_mr "$m" park )"
+check "3p park exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3p parked the racily clean same-size edit" K "$(blob "$b:k")"
+check "3p parked the colliding untracked file" mine-n "$(blob "$b:n")"
+
+# 3q. A file removed from the index whose path is now ignored (F2): status shows only "D  cfg",
+#     yet reset --hard would overwrite the bytes on disk. A directory at such a path is fine.
+pk_repo r2
+echo cfg-base >| "$m/cfg"; echo dd-base >| "$m/dd"; echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+/usr/bin/git -C "$m" rm -q --cached cfg; echo cfg >| "$m/.gitignore"; echo SECRET >| "$m/cfg"
+/usr/bin/git -C "$m" rm -q --cached dd; /bin/rm "$m/dd"; mkdir "$m/dd"; echo inner >| "$m/dd/in"
+echo edit >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3q park exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3q parked the ignored file's bytes" SECRET "$(blob "$b:cfg")"
+check "3q parked the file inside the directory" inner "$(blob "$b:dd/in")"
+check "3q parked the other edit" edit "$(blob "$b:a")"
+
+# 3r. The PARKED count is the number of paths on the parked commit (F7): D cfg + ?? cfg is one path.
+pk_repo r3
+echo cfg-base >| "$m/cfg"; echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+/usr/bin/git -C "$m" rm -q --cached cfg; echo e >| "$m/cfg"; echo mine >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3r park exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3r PARKED says 2 paths" yes "$(has "$out" "PARKED 2 path(s) on branch $b")"
+check "3r the parked commit holds 2 paths" 2 "$(/usr/bin/git -C "$m" diff-tree -r --name-only "$b^" "$b" | wc -l | tr -d ' ')"
+
+# 3s. assume-unchanged (F3): status hides the edit, reset --hard overwrites it. skip-worktree is kept.
+pk_repo r4
+echo cfg-base >| "$m/cfg"; echo s-base >| "$m/s"; echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+/usr/bin/git -C "$m" update-index --assume-unchanged cfg; echo SECRET >| "$m/cfg"
+/usr/bin/git -C "$m" update-index --skip-worktree s; echo SKIP >| "$m/s"
+echo edit >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3s park exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3s parked the assume-unchanged edit" SECRET "$(blob "$b:cfg")"
+check "3s skip-worktree file is not parked" s-base "$(blob "$b:s")"
+check "3s skip-worktree file is untouched in main" SKIP "$(cat "$m/s")"
+check "3s the assume-unchanged bit is still set in main's index" h "$(/usr/bin/git -C "$m" ls-files -v cfg | cut -c1)"
+
+# 3t. A failing post-checkout hook (F5) must not stop park or leave a branch behind.
+pk_repo r5
+echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+printf '#!/bin/sh\nexit 1\n' >| "$m/.git/hooks/post-checkout"; chmod +x "$m/.git/hooks/post-checkout"
+echo edit >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3t park with a failing post-checkout hook exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3t parked the edit" edit "$(blob "$b:a")"
+check "3t only one wip branch" "1" "$(/usr/bin/git -C "$m" branch --list 'wip/*' | wc -l | tr -d ' ')"
+
+# 3u. Deleted paths ending in a newline (F8): perl warns on them unless told not to; stderr is
+#     forwarded too, so every line must still start with MAIN_REFRESH.
+pk_repo r6
+g1=$'gone name\n'; g2=$'unindexed\n'   # perl warns only when the name ends in a newline
+echo x >| "$m/$g1"; echo y >| "$m/$g2"; echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+/bin/rm "$m/$g1"; /usr/bin/git -C "$m" rm -q --cached "$g2"; /bin/rm "$m/$g2"; echo edit >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3u park exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3u every line starts with MAIN_REFRESH" yes "$(only_mr_lines "$out")"
+check "3u parked the deletions" "<missing><missing>" "$(blob "$b:$g1")$(blob "$b:$g2")"
+
+# 3v. A case-only rename under core.ignorecase: the deleted old name is the same file on disk as
+#     the new name, so the deletion check must not refuse it.
+pk_repo r7
+/usr/bin/git -C "$m" config core.ignorecase true
+echo case >| "$m/Case.txt"; echo a >| "$m/a"; base_commit
+echo up >| "$up/up.txt"; push_up
+/usr/bin/git -C "$m" mv Case.txt case.txt 2>/dev/null || { /usr/bin/git -C "$m" mv Case.txt tmp-case && /usr/bin/git -C "$m" mv tmp-case case.txt; }
+echo edit >| "$m/a"
+out="$(run_mr "$m" park)"
+check "3v park with a case-only rename exits 0" "exit=0" "$(echo "$out" | tail -1)"
+check "3v parked the new name" case "$(blob "$b:case.txt")"
 
 echo "== hook budget and docs"
 plugin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
