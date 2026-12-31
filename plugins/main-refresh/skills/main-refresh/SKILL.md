@@ -97,7 +97,7 @@ never fetches on its own. The plugin's prompt hook fetches in the background onc
 | `detect` | Count Claude worktrees under `.claude/worktrees/` | `MAIN_REFRESH_WORKTREES: <n>` | 0 |
 | `check` | Classify without changing anything | one state line, maybe a FIX line | state code |
 | `apply` | Fast-forward main only when check says SAFE | `APPLIED` or the blocking state | 0 or state code |
-| `park` | Move local work to a `wip/main-<date>-<n>` branch and worktree, then land main on origin/main | `PARKED` then `APPLIED` | 0 |
+| `park` | Move local work to a `wip/main-<date>-<n>` branch and worktree, then land main on origin/main | `PARKED` then `APPLIED`, or one `FAILED` line | 0, or 1 on FAILED |
 
 States and exit codes:
 
@@ -110,15 +110,23 @@ States and exit codes:
 | `DIVERGED` | 30 | local main has commits origin/main does not; check and apply stop, park handles it |
 | `LOCKED` | 40 | `.git/index.lock` is over an hour old with no git process running; the script never removes it |
 | `SKIP` | 50 | not a git repository, no origin, no main branch, main checked out nowhere, origin/main not fetched, or an unknown command |
+| `FAILED` | 1 | a git or perl step failed, or park could not capture or check a path; park stopped before it changed main |
 
 ## What park does
 
-`park` always prints two lines, never one. The PARKED line has a different shape depending on
-whether main was BLOCKED or DIVERGED.
+When `park` gets past its checks it prints at least two lines: PARKED, then the line of the step
+that moves main. The PARKED line has a different shape depending on whether main was BLOCKED or DIVERGED.
 
-On BLOCKED: creates the branch and a worktree at `.claude/worktrees/wip-main-<date>-<n>` from the
-current main HEAD, copies dirty tracked files and moves colliding untracked files there, commits
-them, clears main's tracked changes, then fast-forwards main. Output is
+`park` captures main's working tree straight into a commit through a temporary index, so main's
+own index is never written. It carries every dirty tracked change (edits, deletions, renames, mode
+changes, symlinks, a moved submodule pointer) and every untracked file that collides with upstream
+or with a dirty tracked path, including file and directory collisions such as an untracked `foo`
+where upstream adds `foo/bar`. Before it clears main, it checks the copy twice: the parked worktree
+must hold the same bytes as main, and a second capture must give the same tree.
+
+On BLOCKED: creates the branch at the parked commit, with a worktree at
+`.claude/worktrees/wip-main-<date>-<n>`, checks it, removes the colliding untracked files and
+clears main's tracked changes, then fast-forwards main. Output is
 `PARKED <n> path(s) on branch <branch> at <dir>` followed by the fast-forward's own line
 (`APPLIED main fast-forwarded ...`, or a LOCKED/FAILED line if the fast-forward itself could not
 complete).
@@ -132,6 +140,17 @@ commits are now only on it and need a pull request, then a `MAIN_REFRESH_FIX` li
 `git push -u origin <branch>` command.
 
 Do not treat either PARKED line as the whole output: always read the lines after it too.
+
+On FAILED: park stopped before it changed main. It prints one `MAIN_REFRESH: FAILED <reason>; main
+left untouched` line, no PARKED and no APPLIED line, and exits 1. Main's HEAD, index and files,
+colliding untracked files included, are exactly as they were. A branch or worktree it made for the
+failed copy is removed again. The reason names the path when there is one: an unreadable file, a
+nested git repository in the way of upstream, or a path whose bytes a clean filter or line-ending
+setting (such as `core.autocrlf` with mixed line endings) would change.
+
+A FAILED line that follows a PARKED line, or that names the parked branch, is different. The checks
+passed and every byte is on that branch; only a later step (clearing main, the fast-forward, or the
+reset to origin/main) did not finish.
 
 The parked branch is an ordinary branch. Nothing about it is special: rebase it, cherry-pick from
 it, open a PR from it, or delete it when it has served its purpose.
@@ -162,6 +181,9 @@ it, open a PR from it, or delete it when it has served its purpose.
 - `PARKED`: give the branch name and worktree path. Say the work is committed there and main is
   now at origin/main. After a DIVERGED park the commits are only on that branch, so a pull request from it is the way
   to keep them. Ask whether they want that PR or to leave it.
+- `FAILED` from park: say that nothing on main changed, and give the reason and the path from the
+  line. Do not retry park until the cause is fixed: make the file readable, move the nested
+  repository out of the checkout, or commit that file from a worktree instead.
 - `LOCKED`: show the lock path and age. Ask before running the `rm` the FIX line suggests, and
   confirm no git command of theirs is running.
 - `SKIP`: state the reason from the line (no origin, no main, not fetched). Run `git fetch origin`

@@ -17,8 +17,13 @@
 #   detect   print how many Claude worktrees (.claude/worktrees/*) this repository has
 #   check    classify without changing anything; exit code is the state (see below)
 #   apply    fast-forward main when, and only when, check says SAFE
-#   park     move dirty tracked files and colliding untracked files into a new worktree on
-#            a wip/main-<date>-<n> branch, commit them there, then fast-forward main.
+#   park     commit dirty tracked files and colliding untracked files on a new
+#            wip/main-<date>-<n> branch with its own worktree, then fast-forward main.
+#            The commit is built from main's working tree through a temporary index, then
+#            checked: the parked worktree must hold the same bytes as main, and a second
+#            capture must give the same tree. Only then is main cleared. If any path cannot
+#            be captured or checked, park prints FAILED, exits 1 and leaves main's HEAD,
+#            index and files exactly as they were.
 #            When main is DIVERGED, the same branch is created at the current local main
 #            HEAD so every local-only commit stays reachable from it; the dirty and colliding
 #            files are committed on top; then main is reset to origin/main (a fast-forward is
@@ -35,8 +40,13 @@
 #   30 DIVERGED    local main has commits origin/main does not (check/apply stop; park handles it)
 #   40 LOCKED      .git/index.lock exists, is older than an hour, and no git process is running
 #   50 SKIP        no origin, no main branch, or main checked out nowhere
+#   1  FAILED      a git or perl step failed, or park could not capture or check a path;
+#                  park stops before it clears main
 #
-# Every line of output starts with MAIN_REFRESH so a hook can forward it unchanged.
+# Every line of output starts with MAIN_REFRESH so a hook can forward it unchanged. A path with
+# a newline or another control character is printed shell-quoted (printf %q).
+# Paths are read NUL-delimited from git, so spaces, quotes and other bytes git C-quotes are safe.
+# Needs bash 3.2 or later, and perl (one pass for the collision sets and the byte check).
 # Rule: CLAUDE.md "Local main". Evidence: product-portfolio hypotheses H-DRAFT-42bcb836,
 # cb3183ee, 8e6ccda1; vault hypotheses H-DRAFT-9977584e (plugin) and H-DRAFT-d170cdbe
 # (DIVERGED park).
@@ -126,33 +136,86 @@ fi
 behind=$(g rev-list --count HEAD..origin/main)
 
 # ---- collision analysis -------------------------------------------------------------------
-# Upstream paths: everything the fast-forward would write.
-upstream_changed="$(g diff --name-only HEAD origin/main)"
-# Dirty tracked files (modified, deleted, renamed, staged) in the main checkout.
-dirty_tracked="$(g status --porcelain --untracked-files=no | awk '{print $NF}')"
-# Untracked files (not ignored) in the main checkout. Linked worktrees live under
-# .claude/worktrees/ inside the main checkout; they are other checkouts, not local work,
-# and scanning them file by file is slow, so they are left out.
-untracked="$(g status --porcelain --untracked-files=all -- . ':(exclude).claude/worktrees' | awk '$1=="??"{print $2}')"
+# Every path list is NUL-delimited (-z) and lives in a file: git C-quotes a path with a space, a
+# quote or a control character in line output, and $(...) drops NULs. Rename detection is off
+# everywhere, so a rename is a deletion plus an addition and both names are compared.
+tmpd="$(mktemp -d "${TMPDIR:-/tmp}/main-refresh.XXXXXX")" || { say "FAILED could not create a temporary directory"; exit 1; }
+trap '/bin/rm -rf "$tmpd"' EXIT
 
-blocking_tracked=()
-while IFS= read -r p; do
-  [[ -z "$p" ]] && continue
-  if grep -Fxq -- "$p" <<<"$upstream_changed"; then blocking_tracked+=("$p"); fi
-done <<<"$dirty_tracked"
+# Upstream paths: everything the fast-forward would write or remove.
+if ! g diff --name-only -z --no-renames HEAD origin/main >"$tmpd/upstream"; then
+  say "FAILED could not list the paths upstream changed"; exit 1
+fi
+# One status pass: dirty tracked records and untracked files (not ignored). Linked worktrees live
+# under .claude/worktrees/ inside the main checkout; they are other checkouts, not local work, and
+# scanning them file by file is slow, so they are left out. A submodule whose only change is its
+# own dirty contents is left out too: neither a reset nor a fast-forward touches its files.
+if ! g status --porcelain -z --no-renames --untracked-files=all --ignore-submodules=dirty \
+      -- . ':(exclude).claude/worktrees' >"$tmpd/status"; then
+  say "FAILED could not read the status of the main checkout"; exit 1
+fi
 
-blocking_untracked=()
-while IFS= read -r p; do
-  [[ -z "$p" ]] && continue
-  if grep -Fxq -- "$p" <<<"$upstream_changed"; then blocking_untracked+=("$p"); fi
-done <<<"$untracked"
+# One set comparison, in one perl pass. A local path collides with a set when it is in the set,
+# when it is a directory above a path in the set (untracked file foo, upstream adds foo/bar), or
+# when a directory above it is in the set (untracked foo/bar, upstream adds the file foo).
+#   blocking_tracked    dirty tracked paths that collide with upstream            (check, apply)
+#   blocking_untracked  untracked paths that collide with upstream                (check, apply)
+#   capture_untracked   untracked paths that collide with upstream or with a dirty tracked path.
+#                       park carries these: reset --hard would delete or overwrite them.
+#   capture_nested      capture paths that are nested repositories (status prints them as dir/)
+# With core.ignorecase (the default on macOS and Windows) paths are compared case-folded (ASCII), so
+# an untracked Up.TXT collides with an upstream up.txt: on such a filesystem they are one file.
+# Prints five counts: dirty, blocking_tracked, blocking_untracked, capture, nested.
+ignorecase="$(g config --bool core.ignorecase 2>/dev/null || true)"
+counts="$(perl -e '
+  use strict; use warnings;
+  my ($d, $ic) = @ARGV; local $/ = "\0";
+  sub rd { open(my $h, "<", $_[0]) or die "$_[0]: $!\n"; my @a = <$h>; chomp @a; close $h; @a }
+  sub wr { my $f = shift; open(my $h, ">", "$d/$f") or die "$f: $!\n"; print $h map { "$_\0" } @_; close $h or die "$f: $!\n" }
+  sub key { my $p = shift; $p =~ s{/\z}{}; $ic eq "true" ? lc($p) : $p }
+  sub ups { my $p = shift; my @u; push @u, $p while $p =~ s{/[^/]*\z}{}; @u }
+  sub idx { my (%e, %dirs); for (@_) { my $k = key($_); $e{$k} = 1; $dirs{$_} = 1 for ups($k) } [\%e, \%dirs] }
+  sub hit { my ($s, $p) = @_; my $k = key($p); return 1 if $s->[0]{$k} || $s->[1]{$k}; for (ups($k)) { return 1 if $s->[0]{$_} } 0 }
+  my @up = rd("$d/upstream");
+  my (@dirty, @untracked);
+  for (rd("$d/status")) {
+    my ($xy, $p) = (substr($_, 0, 2), substr($_, 3));
+    if ($xy eq "??") { push @untracked, $p } else { push @dirty, $p }
+  }
+  my $u = idx(@up);
+  my $ut = idx(@up, @dirty);
+  my @bt = grep { hit($u, $_) } @dirty;
+  my @bu = grep { hit($u, $_) } @untracked;
+  my @cu = grep { hit($ut, $_) } @untracked;
+  my @nested = grep { m{/\z} } @cu;
+  wr("dirty", @dirty); wr("blocking_tracked", @bt); wr("blocking_untracked", @bu);
+  wr("capture_untracked", @cu); wr("capture_nested", @nested);
+  print join(" ", scalar(@dirty), scalar(@bt), scalar(@bu), scalar(@cu), scalar(@nested)), "\n";
+' "$tmpd" "${ignorecase:-false}")" || { say "FAILED could not compare local paths with upstream (perl)"; exit 1; }
+read -r n_dirty n_bt n_bu n_capture n_nested <<<"$counts"
 
-blocked=$(( ${#blocking_tracked[@]} + ${#blocking_untracked[@]} ))
+blocked=$(( n_bt + n_bu ))
+
+# show <path>: a path for a MAIN_REFRESH line. Ordinary paths, spaces included, print raw. A path
+# with a newline or another control character prints shell-quoted, so it stays on one line.
+show() {
+  case "$1" in
+    *[[:cntrl:]]*) printf '%q' "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+# each <file> <prefix>: one line per NUL-delimited path in the file.
+each() {
+  local p
+  while IFS= read -r -d '' p; do
+    echo "$2$(show "$p")"
+  done <"$1"
+}
 
 report_blocked() {
   say "BLOCKED main is $behind behind origin/main; $blocked local path(s) sit where upstream wrote"
-  for p in "${blocking_tracked[@]+"${blocking_tracked[@]}"}"; do echo "MAIN_REFRESH_BLOCKING: dirty tracked  $p"; done
-  for p in "${blocking_untracked[@]+"${blocking_untracked[@]}"}"; do echo "MAIN_REFRESH_BLOCKING: untracked      $p"; done
+  each "$tmpd/blocking_tracked" "MAIN_REFRESH_BLOCKING: dirty tracked  "
+  each "$tmpd/blocking_untracked" "MAIN_REFRESH_BLOCKING: untracked      "
   fix "$self_path park   # moves these into their own worktree, then fast-forwards main"
 }
 
@@ -187,54 +250,139 @@ if [[ "$cmd" == "apply" ]]; then
 fi
 
 # ---- park ---------------------------------------------------------------------------------
+# park never copies files one by one. It captures main's working tree straight into a commit
+# through a temporary index (main's own index is never written), checks that copy, and only then
+# clears main. Until the copy is checked, main's HEAD, index and files stay exactly as they were.
 if [[ "$cmd" == "park" ]]; then
-  if [[ "$diverged" == false && -z "$dirty_tracked" && "$blocked" -eq 0 ]]; then
+  if [[ "$diverged" == false && "$n_dirty" -eq 0 && "$blocked" -eq 0 ]]; then
     say "NOTHING_TO_PARK main has no dirty tracked files and no colliding untracked files"
     do_ff; exit $?
   fi
   day="$(date -u +%Y-%m-%d)"
   n=1
-  while g show-ref --verify --quiet "refs/heads/wip/main-$day-$n"; do n=$((n+1)); done
+  while g show-ref --verify --quiet "refs/heads/wip/main-$day-$n" || [[ -e "$main_wt/.claude/worktrees/wip-main-$day-$n" ]]; do
+    n=$((n+1))
+  done
   branch="wip/main-$day-$n"
   wt_dir="$main_wt/.claude/worktrees/wip-main-$day-$n"
-  # Base the parking branch at the CURRENT local HEAD so the dirty files apply as they are and,
-  # when diverged, every local-only commit is reachable from the branch.
-  if ! g worktree add --quiet -b "$branch" "$wt_dir" HEAD 2>/dev/null; then
-    say "FAILED could not create worktree $wt_dir"; exit 1
-  fi
-  moved=0
-  # Dirty tracked: copy modified files over; mirror deletions; then restore main's copy.
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    code="${line:0:2}"; p="${line:3}"
-    case "$code" in
-      *D*) rm -f "$wt_dir/$p"; git -C "$wt_dir" rm --quiet --cached -- "$p" 2>/dev/null || true ;;
-      *)   mkdir -p "$wt_dir/$(dirname "$p")"; cp -p "$main_wt/$p" "$wt_dir/$p" ;;
-    esac
-    moved=$((moved+1))
-  done < <(g status --porcelain --untracked-files=no)
-  # Colliding untracked: move (not copy) so main's path is clear for the fast-forward.
-  for p in "${blocking_untracked[@]+"${blocking_untracked[@]}"}"; do
-    mkdir -p "$wt_dir/$(dirname "$p")"
-    mv "$main_wt/$p" "$wt_dir/$p"
-    moved=$((moved+1))
-  done
-  git -C "$wt_dir" add -A >/dev/null 2>&1
-  if [[ -n "$(git -C "$wt_dir" status --porcelain --untracked-files=no)" ]]; then
-    if ! git -C "$wt_dir" -c user.name="${GIT_AUTHOR_NAME:-$(g config user.name || echo main-refresh)}" \
-          -c user.email="${GIT_AUTHOR_EMAIL:-$(g config user.email || echo main-refresh@localhost)}" \
-          commit --quiet --no-verify -m "wip: parked from local main on $day
+  moved=$(( n_dirty + n_capture ))
 
-Moved by main-refresh park so main could fast-forward. $moved path(s)." >/dev/null 2>&1; then
-      say "FAILED nothing committed in $wt_dir; main left untouched"; exit 1
-    fi
-  elif [[ "$diverged" == false ]]; then
-    # Not diverged and nothing staged: the branch would carry nothing main does not already have.
-    say "FAILED nothing committed in $wt_dir; main left untouched"; exit 1
+  # first_err: the first error line git wrote to $tmpd/err (warnings come first), for a FAILED line.
+  first_err() {
+    local l
+    l="$(grep -E '^(error|fatal):' "$tmpd/err" 2>/dev/null | head -1)"
+    [[ -n "$l" ]] || l="$(tail -1 "$tmpd/err" 2>/dev/null)"
+    show "${l:-no detail}"
+  }
+  # failed <reason>: stop before main is touched.
+  failed() { say "FAILED $*; main left untouched"; exit 1; }
+  # discard: remove the branch and worktree this run made, when its copy did not check out.
+  # Main still holds every byte, so the copy is not needed.
+  discard() {
+    g worktree remove --force "$wt_dir" >/dev/null 2>&1
+    g branch -D "$branch" >/dev/null 2>&1
+  }
+
+  if (( n_nested > 0 )); then
+    IFS= read -r -d '' p <"$tmpd/capture_nested"
+    failed "$(show "$p") is a nested git repository in the way of upstream; park cannot carry it as files. Move it out of the checkout by hand, then rerun: $self_path park"
   fi
-  # Now clear main's tracked changes. The bytes are safe in the parked commit.
-  g checkout --quiet -- . 2>/dev/null || true
-  g reset --quiet --hard HEAD >/dev/null 2>&1
+
+  index_src="$(g rev-parse --git-path index)"
+  [[ "$index_src" = /* ]] || index_src="$main_wt/$index_src"
+
+  # build_tree <n>: copy main's index, stage every tracked change (add -u: edits, deletions,
+  # mode changes, symlinks, moved submodule pointers) and every capture path into the copy,
+  # then print the tree id.
+  build_tree() {
+    local idx="$tmpd/index.$1"
+    /bin/cp "$index_src" "$idx" 2>"$tmpd/err" || return 1
+    GIT_INDEX_FILE="$idx" git --literal-pathspecs -C "$main_wt" add -u >/dev/null 2>"$tmpd/err" || return 1
+    if (( n_capture > 0 )); then
+      GIT_INDEX_FILE="$idx" git --literal-pathspecs -C "$main_wt" add -f \
+        --pathspec-from-file="$tmpd/capture_untracked" --pathspec-file-nul >/dev/null 2>"$tmpd/err" || return 1
+    fi
+    GIT_INDEX_FILE="$idx" git -C "$main_wt" write-tree 2>"$tmpd/err"
+  }
+
+  tree="$(build_tree 1)" || failed "could not capture main's files: $(first_err)"
+  head_tree="$(g rev-parse "$local_sha^{tree}")" || failed "could not read main's HEAD tree"
+  if [[ "$tree" == "$head_tree" ]]; then
+    # Not diverged and nothing to carry: the branch would hold nothing main does not already have.
+    [[ "$diverged" == true ]] || failed "nothing to commit for $wt_dir"
+    commit="$local_sha"
+  else
+    # Based at the CURRENT local HEAD so, when diverged, every local-only commit is reachable.
+    commit="$(g -c user.name="${GIT_AUTHOR_NAME:-$(g config user.name || echo main-refresh)}" \
+          -c user.email="${GIT_AUTHOR_EMAIL:-$(g config user.email || echo main-refresh@localhost)}" \
+          commit-tree "$tree" -p "$local_sha" -m "wip: parked from local main on $day
+
+Moved by main-refresh park so main could fast-forward. $moved path(s)." 2>"$tmpd/err")" \
+      || failed "could not write the parked commit: $(first_err)"
+  fi
+  if ! g worktree add --quiet -b "$branch" "$wt_dir" "$commit" >/dev/null 2>"$tmpd/err"; then
+    # The branch name was free before this call, so a branch by that name now is this run's own.
+    g branch -D "$branch" >/dev/null 2>&1
+    failed "could not create worktree $wt_dir: $(first_err)"
+  fi
+
+  # Check the copy byte for byte: every path the parked commit changes must read back in the
+  # parked worktree exactly as it reads in main. This catches a lossy clean filter, such as
+  # mixed line endings under core.autocrlf.
+  if ! g diff-tree -r -z --no-renames "$local_sha" "$commit" >"$tmpd/parked" 2>"$tmpd/err"; then
+    discard; failed "could not list the parked paths: $(first_err)"
+  fi
+  perl -e '
+    use strict; use warnings; use File::Compare;
+    my ($m, $w, $list, $out) = @ARGV; local $/ = "\0";
+    open(my $h, "<", $list) or die "$list: $!\n";
+    open(my $o, ">", $out) or die "$out: $!\n";
+    my $bad = 0;
+    while (defined(my $hdr = <$h>)) {
+      chomp $hdr;
+      my $p = <$h>; die "short diff-tree record\n" unless defined $p; chomp $p;
+      my $mode = (split / /, substr($hdr, 1))[1];
+      my ($a, $b) = ("$m/$p", "$w/$p");
+      my $ok;
+      # A deleted path holds no file in the copy; a directory there is fine (its files are listed).
+      if    ($mode eq "000000") { $ok = !-l $b && (!-e $b || -d $b) }
+      elsif ($mode eq "160000") { $ok = 1 }
+      elsif ($mode eq "120000") { $ok = -l $a && -l $b && readlink($a) eq readlink($b) }
+      else  { $ok = !-l $a && -f $a && !-l $b && -f $b && compare($a, $b) == 0 }
+      next if $ok;
+      print $o "$p\0"; $bad++;
+    }
+    close $o or die "$out: $!\n";
+    exit($bad ? 1 : 0);
+  ' "$main_wt" "$wt_dir" "$tmpd/parked" "$tmpd/mismatch"
+  rc=$?
+  if (( rc == 1 )); then
+    IFS= read -r -d '' p <"$tmpd/mismatch"
+    discard; failed "the parked copy of $(show "$p") does not match main's bytes (a clean filter or line-ending setting changed it)"
+  elif (( rc != 0 )); then
+    discard; failed "could not compare the parked copy with main (perl)"
+  fi
+
+  # Build the tree a second time, right before clearing: main must not have changed meanwhile.
+  tree2="$(build_tree 2)" || { discard; failed "could not capture main's files a second time: $(first_err)"; }
+  if [[ "$tree2" != "$tree" ]]; then
+    discard; failed "main's files changed while park ran"
+  fi
+
+  # Now clear main. The bytes are checked and safe in the parked commit. Captured untracked files
+  # go first (with any directory they leave empty), then the tracked changes.
+  while IFS= read -r -d '' p; do
+    if ! /bin/rm -f "$main_wt/$p" 2>/dev/null; then
+      say "FAILED could not remove $(show "$p") from main; every parked byte is on branch $branch at $wt_dir"
+      exit 1
+    fi
+    d="$p"
+    while [[ "$d" == */* ]]; do d="${d%/*}"; rmdir "$main_wt/$d" 2>/dev/null || break; done
+  done <"$tmpd/capture_untracked"
+  if ! g reset --quiet --hard "$local_sha" >/dev/null 2>"$tmpd/err"; then
+    say "FAILED could not clear main's tracked changes: $(first_err); every parked byte is on branch $branch at $wt_dir"
+    exit 1
+  fi
   if [[ "$diverged" == true ]]; then
     # A fast-forward is impossible when diverged. The local-only commits are reachable from
     # $branch, so resetting main is lossless.
